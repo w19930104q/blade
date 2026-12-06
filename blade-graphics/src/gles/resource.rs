@@ -340,7 +340,11 @@ impl crate::traits::ResourceDevice for super::Context {
         texture: super::Texture,
         desc: crate::TextureViewDesc,
     ) -> super::TextureView {
-        //TODO: actual reinterpretation
+        crate::compatibility::check_view_format(texture.format, desc.format)
+            .unwrap_or_else(|error| panic!("texture view '{}' rejected: {error}", desc.name));
+        // GLES views currently alias the underlying texture or renderbuffer.
+        // The compatibility check above prevents a format reinterpretation the
+        // backend does not implement.
         super::TextureView {
             inner: texture.inner,
             target_size: texture.target_size,

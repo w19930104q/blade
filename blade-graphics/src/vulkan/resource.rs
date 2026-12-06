@@ -584,6 +584,51 @@ impl crate::traits::ResourceDevice for super::Context {
             ..Default::default()
         };
 
+        crate::compatibility::check_usage_for_format(desc.format, desc.usage)
+            .unwrap_or_else(|error| panic!("texture '{}' rejected: {error}", desc.name));
+
+        let mut required_format_features = vk::FormatFeatureFlags::empty();
+        if desc.usage.contains(crate::TextureUsage::COPY) {
+            required_format_features |=
+                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        }
+        if desc.usage.contains(crate::TextureUsage::RESOURCE) {
+            required_format_features |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        }
+        if desc.usage.contains(crate::TextureUsage::TARGET) {
+            required_format_features |=
+                if desc.format.aspects().contains(crate::TexelAspects::COLOR) {
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                } else {
+                    vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+                };
+        }
+        if desc.usage.contains(crate::TextureUsage::STORAGE) {
+            required_format_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+        }
+        if !required_format_features.is_empty() {
+            let format_properties = unsafe {
+                self.inner
+                    .instance
+                    .core
+                    .get_physical_device_format_properties(
+                        self.physical_device,
+                        super::map_texture_format(desc.format),
+                    )
+            };
+            if !format_properties
+                .optimal_tiling_features
+                .contains(required_format_features)
+            {
+                panic!(
+                    "texture '{}' format {:?} does not support requested usage {:?}; \
+                     missing Vulkan format features {required_format_features:?} in \
+                     optimal tiling (available {:?})",
+                    desc.name, desc.format, desc.usage, format_properties.optimal_tiling_features
+                );
+            }
+        }
+
         if let Some(external_next) = external_next.as_mut() {
             vk_info = vk_info.push_next(external_next);
         }
@@ -644,6 +689,8 @@ impl crate::traits::ResourceDevice for super::Context {
         texture: super::Texture,
         desc: crate::TextureViewDesc,
     ) -> super::TextureView {
+        crate::compatibility::check_view_format(texture.format, desc.format)
+            .unwrap_or_else(|error| panic!("texture view '{}' rejected: {error}", desc.name));
         let aspects = desc.format.aspects();
         let subresource_range = super::map_subresource_range(desc.subresources, aspects);
         let vk_info = vk::ImageViewCreateInfo {
@@ -674,6 +721,8 @@ impl crate::traits::ResourceDevice for super::Context {
     }
 
     fn create_sampler(&self, desc: crate::SamplerDesc) -> super::Sampler {
+        // Sampler creation has no texture-view format. The paired combination
+        // is checked with `crate::compatibility::check_sampler_for_view`.
         let mut vk_info = vk::SamplerCreateInfo {
             mag_filter: map_filter_mode(desc.mag_filter),
             min_filter: map_filter_mode(desc.min_filter),

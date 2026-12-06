@@ -479,6 +479,8 @@ impl crate::traits::ShaderDevice for super::Context {
     }
 
     fn create_render_pipeline(&self, desc: crate::RenderPipelineDesc) -> super::RenderPipeline {
+        crate::compatibility::validate_render_pipeline_desc(&desc)
+            .unwrap_or_else(|error| panic!("render pipeline '{}' rejected: {error}", desc.name));
         let mut layout = make_pipeline_layout(desc.data_layouts, desc.vertex_fetches.len() as u32);
 
         let triangle_fill_mode = match desc.primitive.wireframe {

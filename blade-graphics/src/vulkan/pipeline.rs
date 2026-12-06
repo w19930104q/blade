@@ -557,6 +557,8 @@ impl crate::traits::ShaderDevice for super::Context {
     }
 
     fn create_render_pipeline(&self, desc: crate::RenderPipelineDesc) -> super::RenderPipeline {
+        crate::compatibility::validate_render_pipeline_desc(&desc)
+            .unwrap_or_else(|error| panic!("render pipeline '{}' rejected: {error}", desc.name));
         let mut group_infos = desc
             .data_layouts
             .iter()
