@@ -1093,6 +1093,257 @@ fn snapshot_bunnymark() {
     target.destroy(&context);
 }
 
+fn transparent_quad_geometry(emissive: [f32; 3], alpha: f32) -> blade_render::ProceduralGeometry {
+    let encode_normal = |x: f32, y: f32, z: f32| -> u32 {
+        let quantize = |value: f32| ((value.clamp(-1.0, 1.0) * 127.0 + 0.5) as i8) as u8 as u32;
+        quantize(x) | (quantize(y) << 8) | (quantize(z) << 16)
+    };
+    let normal = encode_normal(0.0, 0.0, 1.0);
+    let tangent = encode_normal(1.0, 0.0, 0.0);
+    let half = 2.0_f32;
+    let positions = [
+        [-half, -half, 0.0],
+        [half, -half, 0.0],
+        [half, half, 0.0],
+        [-half, half, 0.0],
+    ];
+    let vertices = positions
+        .into_iter()
+        .enumerate()
+        .map(|(index, position)| blade_render::Vertex {
+            position,
+            bitangent_sign: 1.0,
+            tex_coords: [
+                if index == 1 || index == 2 { 1.0 } else { 0.0 },
+                if index >= 2 { 1.0 } else { 0.0 },
+            ],
+            normal,
+            tangent,
+        })
+        .collect();
+
+    blade_render::ProceduralGeometry {
+        name: "transparent-layer-quad".into(),
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        base_color_factor: [1.0, 1.0, 1.0, alpha],
+        metalness: 0.0,
+        roughness: 0.5,
+        emissive_factor: emissive,
+    }
+}
+
+fn translation_z(z: f32) -> gpu::Transform {
+    let mut transform = gpu::IDENTITY_TRANSFORM;
+    transform.z.w = z;
+    transform
+}
+
+/// Three overlapping quads: an opaque red backing, a distant blue layer, and
+/// a near green layer. Rendering the objects in different vector orders must
+/// produce the same back-to-front alpha composition.
+#[test]
+#[ignore = "requires a working GPU context"]
+fn transparent_raster_layers_sort_stably() {
+    let context = unsafe { gpu::Context::init(gpu::ContextDesc::default()).unwrap() };
+    let size = gpu::Extent {
+        width: 64,
+        height: 64,
+        depth: 1,
+    };
+    let format = gpu::TextureFormat::Rgba8Unorm;
+    let harness = PbrHarness::new(context, "transparent-raster", false);
+    let context = std::sync::Arc::clone(&harness.context);
+
+    let mut setup_encoder = context.create_command_encoder(gpu::CommandEncoderDesc {
+        name: "transparent-setup",
+        buffer_count: 1,
+        manual_barriers: false,
+    });
+    setup_encoder.start();
+    let mut rasterizer = blade_render::Rasterizer::new(
+        &mut setup_encoder,
+        &context,
+        harness.shaders.clone(),
+        &harness.asset_hub.shaders,
+        &blade_render::RenderConfig {
+            surface_size: size,
+            surface_info: gpu::SurfaceInfo {
+                format,
+                alpha: gpu::AlphaMode::Ignored,
+            },
+            color_space: gpu::ColorSpace::Linear,
+            max_debug_lines: 1,
+        },
+    );
+    let mut setup_buffers = Vec::new();
+    harness
+        .asset_hub
+        .flush(&mut setup_encoder, &mut setup_buffers);
+    let sync_point = context.submit(&mut setup_encoder);
+    assert!(
+        context
+            .wait_for(&sync_point, snapshot::READBACK_TIMEOUT_MS)
+            .unwrap()
+    );
+    context.destroy_command_encoder(&mut setup_encoder);
+    for buffer in setup_buffers {
+        context.destroy_buffer(buffer);
+    }
+
+    let layer_specs: [([f32; 3], f32, f32); 3] = [
+        ([1.0, 0.0, 0.0], 1.0, 0.0),
+        ([0.0, 0.0, 0.8], 0.5, 2.0),
+        ([0.0, 0.8, 0.0], 0.5, 4.0),
+    ];
+    let mut models = Vec::with_capacity(layer_specs.len());
+    for (emissive, alpha, _z) in layer_specs {
+        let model = harness.asset_hub.models.baker.create_model(
+            "transparent-layers",
+            vec![transparent_quad_geometry(emissive, alpha)],
+        );
+        models.push(harness.asset_hub.models.insert(model));
+    }
+
+    let camera = blade_render::Camera {
+        pos: [0.0, 0.0, 8.0].into(),
+        rot: mint::Quaternion {
+            v: [0.0; 3].into(),
+            s: 1.0,
+        },
+        fov_y: 0.8,
+        depth: 100.0,
+        fov: None,
+    };
+    let raster_config = blade_render::RasterConfig {
+        clear_color: gpu::TextureColor::OpaqueBlack,
+        light_dir: mint::Vector3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        },
+        light_color: mint::Vector3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        ambient_color: mint::Vector3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        space_sky: false,
+        directional_shadows: None,
+    };
+
+    let mut render_order = |order: &[usize]| -> Vec<u8> {
+        let mut objects: Vec<blade_render::Object> = order
+            .iter()
+            .map(|&layer| {
+                let z = layer_specs[layer].2;
+                let mut object = blade_render::Object::from(models[layer]);
+                object.transform = translation_z(z);
+                object.prev_transform = object.transform;
+                object
+            })
+            .collect();
+        let target = snapshot::OffscreenTarget::new(&context, size, format);
+        let mut encoder = context.create_command_encoder(gpu::CommandEncoderDesc {
+            name: "transparent-raster",
+            buffer_count: 1,
+            manual_barriers: false,
+        });
+        encoder.start();
+        let mut frame_resources = blade_render::FrameResources::default();
+        rasterizer.prepare(
+            &mut encoder,
+            &mut objects,
+            &harness.asset_hub,
+            &context,
+            &mut frame_resources,
+        );
+        rasterizer.render_directional_shadows(
+            &mut encoder,
+            &camera,
+            &objects,
+            &harness.asset_hub,
+            &raster_config,
+        );
+        encoder.init_texture(target.texture);
+        encoder.init_texture(rasterizer.depth_texture());
+        {
+            let mut pass = encoder.render(
+                "transparent-layers",
+                gpu::RenderTargetSet {
+                    colors: &[gpu::RenderTarget {
+                        view: target.view,
+                        init_op: gpu::InitOp::Clear(gpu::TextureColor::OpaqueBlack),
+                        finish_op: gpu::FinishOp::Store,
+                    }],
+                    depth_stencil: Some(gpu::RenderTarget {
+                        view: rasterizer.depth_view(),
+                        init_op: gpu::InitOp::Clear(gpu::TextureColor::White),
+                        finish_op: gpu::FinishOp::Store,
+                    }),
+                },
+            );
+            rasterizer.render(
+                &mut pass,
+                &camera,
+                &objects,
+                &harness.asset_hub,
+                None,
+                &[],
+                &raster_config,
+            );
+        }
+        let pixels = target.read_pixels(&context, &mut encoder);
+        for object in &mut objects {
+            object.destroy_gpu(&context);
+        }
+        for buffer in frame_resources.buffers {
+            context.destroy_buffer(buffer);
+        }
+        context.destroy_command_encoder(&mut encoder);
+        target.destroy(&context);
+        pixels
+    };
+
+    let canonical = render_order(&[0, 1, 2]);
+    let reordered = render_order(&[2, 0, 1]);
+    let center = (size.height / 2 * size.width + size.width / 2) as usize * 4;
+    let canonical_center = &canonical[center..center + 4];
+    let reordered_center = &reordered[center..center + 4];
+    println!("canonical center RGBA: {canonical_center:?}");
+    println!("reordered center RGBA: {reordered_center:?}");
+
+    let max_channel_difference = canonical
+        .iter()
+        .zip(reordered.iter())
+        .map(|(a, b)| (*a as i32 - *b as i32).abs())
+        .max()
+        .unwrap_or_default();
+    assert!(
+        max_channel_difference <= 2,
+        "reordering objects changed the composite by {max_channel_difference} levels"
+    );
+    assert!(
+        canonical_center[1] > canonical_center[2] + 20,
+        "the nearer green layer should be composited after the farther blue layer: {canonical_center:?}"
+    );
+    assert!(
+        reordered_center[1] > reordered_center[2] + 20,
+        "the reordered scene should use the same depth order: {reordered_center:?}"
+    );
+    assert!(
+        canonical_center[0] > 0 && canonical_center[1] > 0 && canonical_center[2] > 0,
+        "the opaque backing and both transparent layers should contribute: {canonical_center:?}"
+    );
+
+    rasterizer.destroy(&context);
+    harness.destroy();
+}
+
 #[cfg(not(gles))]
 #[test]
 #[ignore = "requires a working GPU context with ray tracing"]

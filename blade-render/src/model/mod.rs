@@ -843,6 +843,7 @@ impl Baker {
                 index_offset,
                 blade_graphics::limits::STORAGE_BUFFER_ALIGNMENT,
             );
+            let transparent = geo.base_color_factor[3] < 1.0;
 
             unsafe {
                 ptr::copy_nonoverlapping(
@@ -883,6 +884,7 @@ impl Baker {
                 metalness: geo.metalness,
                 roughness: geo.roughness,
                 emissive_factor: geo.emissive_factor,
+                transparent,
                 ..Material::default()
             });
 
@@ -895,7 +897,7 @@ impl Baker {
                 index_type,
                 triangle_count,
                 transform_data: transform_buffer.at(transform_offset),
-                is_opaque: true,
+                is_opaque: !transparent,
             });
 
             model_geometries.push(Geometry {

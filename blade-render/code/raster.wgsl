@@ -262,7 +262,13 @@ fn shade_local_light(mat: Material, n: vec3<f32>, v: vec3<f32>, world_pos: vec3<
 @fragment
 fn raster_fs(input: VertexOutput) -> @location(0) vec4<f32> {
     let mr_sample = textureSample(metallic_roughness_tex, samp, input.uv);
-    let base_color = textureSample(base_color_tex, samp, input.uv).rgb * draw_params.base_color_factor.rgb;
+    let base_color_sample = textureSample(base_color_tex, samp, input.uv);
+    let base_color = base_color_sample.rgb * draw_params.base_color_factor.rgb;
+    let alpha = clamp(
+        base_color_sample.a * draw_params.base_color_factor.a,
+        0.0,
+        1.0,
+    );
     let mat = material_from_metallic_roughness(
         base_color,
         clamp(draw_params.material.y * mr_sample.z, 0.0, 1.0),
@@ -292,7 +298,8 @@ fn raster_fs(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = ambient + light + local + emissive;
 
     let mapped = color / (color + vec3<f32>(1.0));
-    return vec4<f32>(encode_surface_color(mapped, frame_params.settings.y > 0.5), 1.0);
+    let encoded_color = encode_surface_color(mapped, frame_params.settings.y > 0.5);
+    return vec4<f32>(encoded_color, alpha);
 }
 
 struct SkyOutput {

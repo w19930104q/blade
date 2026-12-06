@@ -3,7 +3,11 @@ use crate::{
     skin::{self, SkinPass, SkinningParams},
 };
 use blade_graphics as gpu;
-use std::mem;
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    mem,
+};
 
 fn geometry_matrix(
     model: &crate::Model,
@@ -11,6 +15,48 @@ fn geometry_matrix(
     pose: Option<&crate::Pose>,
 ) -> glam::Mat4 {
     mat4_transform(&model.geometry_transform(geometry, pose))
+}
+
+/// Order transparent draws from the farthest surface to the nearest one.
+///
+/// Depth is the camera-space distance along the view axis. The tie breaker is
+/// independent of the order in which objects were supplied, so reordering the
+/// scene does not change the compositing order for coincident depths.
+fn sort_transparent_draw_indices(
+    indices: &mut [usize],
+    camera_depth: impl Fn(usize) -> f32,
+    tie_breaker: impl Fn(usize) -> u64,
+) {
+    indices.sort_by(|&left, &right| {
+        camera_depth(right)
+            .total_cmp(&camera_depth(left))
+            .then_with(|| tie_breaker(left).cmp(&tie_breaker(right)))
+    });
+}
+
+fn stable_draw_tie_breaker(
+    model: blade_asset::Handle<crate::Model>,
+    geometry_index: usize,
+    world_transform: glam::Mat4,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    model.hash(&mut hasher);
+    geometry_index.hash(&mut hasher);
+    for component in world_transform.to_cols_array() {
+        component.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn camera_space_depth(camera: &crate::Camera, world_position: glam::Vec3) -> f32 {
+    let view = glam::Mat4::from_rotation_translation(
+        glam::Quat::from(camera.rot),
+        glam::Vec3::from(camera.pos),
+    )
+    .inverse();
+    let view_position = view.transform_point3(world_position);
+    // The camera looks along negative view Z in this coordinate convention.
+    (-view_position.z).max(0.0)
 }
 
 /// Maximum local lights the forward pass considers per fragment.
@@ -253,9 +299,44 @@ enum Variant {
 struct RasterPipelines {
     main: gpu::RenderPipeline,
     main_skinned: gpu::RenderPipeline,
+    main_transparent: gpu::RenderPipeline,
+    main_transparent_skinned: gpu::RenderPipeline,
     sky: gpu::RenderPipeline,
     shadow: gpu::RenderPipeline,
     shadow_skinned: gpu::RenderPipeline,
+}
+
+struct RasterDrawPlan {
+    transparent: bool,
+    camera_depth: f32,
+    tie_breaker: u64,
+    skinned: bool,
+    main_data: RasterMainData,
+    skin_data: Option<RasterSkinData>,
+    vertex_buffer: gpu::BufferPiece,
+    skin_vertex_buffer: gpu::BufferPiece,
+    index_buffer: Option<(gpu::BufferPiece, gpu::IndexType, u32)>,
+    vertex_count: u32,
+}
+
+impl RasterDrawPlan {
+    fn draw(&self, pass: &mut gpu::RenderCommandEncoder<'_>, pipeline: &gpu::RenderPipeline) {
+        let mut pc = pass.with(pipeline);
+        pc.bind(0, &self.main_data);
+        if let Some(skin_data) = self.skin_data.as_ref() {
+            pc.bind(1, skin_data);
+        }
+        pc.bind_vertex(0, self.vertex_buffer);
+        if self.skinned {
+            pc.bind_vertex(1, self.skin_vertex_buffer);
+        }
+        match self.index_buffer {
+            Some((index_buffer, index_type, index_count)) => {
+                pc.draw_indexed(index_buffer, index_type, index_count, 0, 0, 1);
+            }
+            None => pc.draw(0, self.vertex_count, 0, 1),
+        }
+    }
 }
 
 impl RasterPipelines {
@@ -264,6 +345,7 @@ impl RasterPipelines {
         info: gpu::SurfaceInfo,
         gpu: &gpu::Context,
         variant: Variant,
+        transparent: bool,
     ) -> gpu::RenderPipeline {
         shader.check_struct_size::<RasterFrameParams>();
         shader.check_struct_size::<LocalLightParams>();
@@ -276,6 +358,12 @@ impl RasterPipelines {
         let (name, vertex_entry) = match variant {
             Variant::Rigid => ("raster", "raster_vs"),
             Variant::Skinned => ("raster-skinned", "raster_skinned_vs"),
+        };
+        let name = match (variant, transparent) {
+            (Variant::Rigid, false) => name,
+            (Variant::Skinned, false) => name,
+            (Variant::Rigid, true) => "raster-transparent",
+            (Variant::Skinned, true) => "raster-skinned-transparent",
         };
         let (data_layouts, vertex_fetches) = match variant {
             Variant::Rigid => (
@@ -310,13 +398,20 @@ impl RasterPipelines {
             },
             depth_stencil: Some(gpu::DepthStencilState {
                 format: gpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
+                // Transparent layers composite in back-to-front order and must
+                // not hide later layers behind their own depth. Opaque geometry
+                // has already written the nearest surface into this target.
+                depth_write_enabled: !transparent,
                 depth_compare: gpu::CompareFunction::Less,
                 stencil: gpu::StencilState::default(),
                 bias: gpu::DepthBiasState::default(),
             }),
             fragment: Some(shader.at("raster_fs")),
-            color_targets: &[info.format.into()],
+            color_targets: &[gpu::ColorTargetState {
+                format: info.format,
+                blend: transparent.then_some(gpu::BlendState::ALPHA_BLENDING),
+                write_mask: gpu::ColorWrites::ALL,
+            }],
             multisample_state: gpu::MultisampleState::default(),
         })
     }
@@ -429,8 +524,28 @@ impl RasterPipelines {
     ) -> Result<Self, &'static str> {
         let shader = shader_man[shaders.raster].raw.as_ref().unwrap();
         Ok(Self {
-            main: Self::create_main(shader, config.surface_info, gpu, Variant::Rigid),
-            main_skinned: Self::create_main(shader, config.surface_info, gpu, Variant::Skinned),
+            main: Self::create_main(shader, config.surface_info, gpu, Variant::Rigid, false),
+            main_skinned: Self::create_main(
+                shader,
+                config.surface_info,
+                gpu,
+                Variant::Skinned,
+                false,
+            ),
+            main_transparent: Self::create_main(
+                shader,
+                config.surface_info,
+                gpu,
+                Variant::Rigid,
+                true,
+            ),
+            main_transparent_skinned: Self::create_main(
+                shader,
+                config.surface_info,
+                gpu,
+                Variant::Skinned,
+                true,
+            ),
             sky: Self::create_sky(shader, config.surface_info, gpu),
             shadow: Self::create_shadow(shader, gpu, Variant::Rigid),
             shadow_skinned: Self::create_shadow(shader, gpu, Variant::Skinned),
@@ -597,6 +712,8 @@ impl Rasterizer {
         gpu.destroy_sampler(self.sampler_shadow);
         gpu.destroy_render_pipeline(&mut self.pipelines.main);
         gpu.destroy_render_pipeline(&mut self.pipelines.main_skinned);
+        gpu.destroy_render_pipeline(&mut self.pipelines.main_transparent);
+        gpu.destroy_render_pipeline(&mut self.pipelines.main_transparent_skinned);
         gpu.destroy_render_pipeline(&mut self.pipelines.sky);
         gpu.destroy_render_pipeline(&mut self.pipelines.shadow);
         gpu.destroy_render_pipeline(&mut self.pipelines.shadow_skinned);
@@ -632,9 +749,23 @@ impl Rasterizer {
             && let Ok(ref shader) = asset_hub.shaders[self.shaders.raster].raw
         {
             self.pipelines.main =
-                RasterPipelines::create_main(shader, self.surface_info, gpu, Variant::Rigid);
-            self.pipelines.main_skinned =
-                RasterPipelines::create_main(shader, self.surface_info, gpu, Variant::Skinned);
+                RasterPipelines::create_main(shader, self.surface_info, gpu, Variant::Rigid, false);
+            self.pipelines.main_skinned = RasterPipelines::create_main(
+                shader,
+                self.surface_info,
+                gpu,
+                Variant::Skinned,
+                false,
+            );
+            self.pipelines.main_transparent =
+                RasterPipelines::create_main(shader, self.surface_info, gpu, Variant::Rigid, true);
+            self.pipelines.main_transparent_skinned = RasterPipelines::create_main(
+                shader,
+                self.surface_info,
+                gpu,
+                Variant::Skinned,
+                true,
+            );
             self.pipelines.sky = RasterPipelines::create_sky(shader, self.surface_info, gpu);
             self.pipelines.shadow = RasterPipelines::create_shadow(shader, gpu, Variant::Rigid);
             self.pipelines.shadow_skinned =
@@ -876,6 +1007,14 @@ impl Rasterizer {
         let env_map_enabled = environment_map.is_some();
         let frame_params = self.make_frame_params(camera, config, env_map_enabled);
         let light_params = pack_local_lights(local_lights, camera);
+        let env_map = environment_map
+            .map(|handle| asset_hub.textures[handle].view)
+            .unwrap_or(self.dummy.black_view);
+
+        // Build every draw description before recording commands. Transparent
+        // draws are reordered below; their bindings and vertex/index pieces are
+        // owned by the plan and remain valid for the frame.
+        let mut plans = Vec::new();
         {
             for object in objects {
                 let model = &asset_hub.models[object.model];
@@ -884,14 +1023,8 @@ impl Rasterizer {
                 let pose = object.pose.as_ref();
                 let (vertex_buffer, compute_skinned) = Self::object_vertices(object, model);
 
-                for geometry in model.geometries.iter() {
+                for (geometry_index_in_model, geometry) in model.geometries.iter().enumerate() {
                     let skinned = geometry.skin_index.is_some() && !compute_skinned;
-                    let pipeline = if skinned {
-                        &self.pipelines.main_skinned
-                    } else {
-                        &self.pipelines.main
-                    };
-                    let mut pc = pass.with(pipeline);
                     let geometry_transform = geometry_matrix(model, geometry, pose);
                     let world_transform = object_transform * geometry_transform;
                     let normal_transform = object_normal * geometry_transform.inverse().transpose();
@@ -914,12 +1047,19 @@ impl Rasterizer {
                         }
                         None => (self.dummy.white_view, 0.0),
                     };
-                    //Note: the dummies are white, so that the factors are unaffected
-                    let texture_or_white =
-                        |handle: Option<blade_asset::Handle<crate::Texture>>| match handle {
-                            Some(handle) => asset_hub.textures[handle].view,
-                            None => self.dummy.white_view,
-                        };
+                    // Note: the dummies are white, so that the factors are unaffected.
+                    let base_color_tex = match material.base_color_texture {
+                        Some(handle) => asset_hub.textures[handle].view,
+                        None => self.dummy.white_view,
+                    };
+                    let metallic_roughness_tex = match material.metallic_roughness_texture {
+                        Some(handle) => asset_hub.textures[handle].view,
+                        None => self.dummy.white_view,
+                    };
+                    let emissive_tex = match material.emissive_texture {
+                        Some(handle) => asset_hub.textures[handle].view,
+                        None => self.dummy.white_view,
+                    };
                     let draw_params = RasterDrawParams {
                         model: world_transform.to_cols_array(),
                         normal_quat: normal_quat.to_array(),
@@ -937,64 +1077,93 @@ impl Rasterizer {
                         ],
                         material: [normal_scale, material.metalness, material.roughness, 0.0],
                     };
-                    pc.bind(
-                        0,
-                        &RasterMainData {
-                            frame_params,
-                            light_params,
-                            draw_params,
-                            samp: self.sampler_linear,
-                            base_color_tex: texture_or_white(material.base_color_texture),
-                            normal_tex,
-                            metallic_roughness_tex: texture_or_white(
-                                material.metallic_roughness_texture,
-                            ),
-                            emissive_tex: texture_or_white(material.emissive_texture),
-                            shadow_samp: self.sampler_shadow,
-                            shadow_tex: self.shadow_view,
-                        },
-                    );
-                    if skinned {
-                        pc.bind(
-                            1,
-                            &RasterSkinData {
-                                skinning_params: skin::make_skinning_params(model, geometry, pose),
-                            },
-                        );
-                    }
                     let vertex_count = geometry.vertex_range.end - geometry.vertex_range.start;
                     let index_count = geometry.triangle_count * 3;
                     let vertex_offset =
                         geometry.vertex_range.start as u64 * mem::size_of::<Vertex>() as u64;
-                    pc.bind_vertex(0, vertex_buffer.at(vertex_offset));
-                    if skinned {
-                        pc.bind_vertex(
-                            1,
-                            model
-                                .skin_vertex_buffer
-                                .at(geometry.vertex_range.start as u64
-                                    * mem::size_of::<crate::SkinVertex>() as u64),
-                        );
-                    }
-                    match geometry.index_type {
-                        Some(index_type) => pc.draw_indexed(
+                    let skin_vertex_buffer = model
+                        .skin_vertex_buffer
+                        .at(geometry.vertex_range.start as u64
+                            * mem::size_of::<crate::SkinVertex>() as u64);
+                    let index_buffer = geometry.index_type.map(|index_type| {
+                        (
                             model.index_buffer.at(geometry.index_offset),
                             index_type,
                             index_count,
-                            0,
-                            0,
-                            1,
-                        ),
-                        None => pc.draw(0, vertex_count, 0, 1),
-                    }
+                        )
+                    });
+                    let camera_depth =
+                        camera_space_depth(camera, world_transform.w_axis.truncate());
+                    let tie_breaker = stable_draw_tie_breaker(
+                        object.model,
+                        geometry_index_in_model,
+                        world_transform,
+                    );
+
+                    plans.push(RasterDrawPlan {
+                        transparent: material.transparent,
+                        camera_depth,
+                        tie_breaker,
+                        skinned,
+                        main_data: RasterMainData {
+                            frame_params,
+                            light_params,
+                            draw_params,
+                            samp: self.sampler_linear,
+                            base_color_tex,
+                            normal_tex,
+                            metallic_roughness_tex,
+                            emissive_tex,
+                            shadow_samp: self.sampler_shadow,
+                            shadow_tex: self.shadow_view,
+                        },
+                        skin_data: skinned.then(|| RasterSkinData {
+                            skinning_params: skin::make_skinning_params(model, geometry, pose),
+                        }),
+                        vertex_buffer: vertex_buffer.at(vertex_offset),
+                        skin_vertex_buffer,
+                        index_buffer,
+                        vertex_count,
+                    });
                 }
             }
         }
 
-        let env_map = environment_map
-            .map(|handle| asset_hub.textures[handle].view)
-            .unwrap_or(self.dummy.black_view);
+        // Opaque surfaces write depth and can be drawn in scene order.
+        for plan in &plans {
+            if !plan.transparent {
+                let pipeline = if plan.skinned {
+                    &self.pipelines.main_skinned
+                } else {
+                    &self.pipelines.main
+                };
+                plan.draw(pass, pipeline);
+            }
+        }
+
+        // The sky is behind every surface and must be in the color target
+        // before alpha layers are blended over it.
         self.render_sky(pass, frame_params, env_map);
+
+        let mut transparent_indices: Vec<usize> = plans
+            .iter()
+            .enumerate()
+            .filter_map(|(index, plan)| plan.transparent.then_some(index))
+            .collect();
+        sort_transparent_draw_indices(
+            &mut transparent_indices,
+            |index| plans[index].camera_depth,
+            |index| plans[index].tie_breaker,
+        );
+        for index in transparent_indices {
+            let plan = &plans[index];
+            let pipeline = if plan.skinned {
+                &self.pipelines.main_transparent_skinned
+            } else {
+                &self.pipelines.main_transparent
+            };
+            plan.draw(pass, pipeline);
+        }
     }
 
     pub fn render_debug_lines(
@@ -1350,4 +1519,36 @@ fn mat4_transform(t: &gpu::Transform) -> glam::Mat4 {
         w_axis: glam::Vec4::W,
     }
     .transpose()
+}
+
+#[cfg(test)]
+mod transparency_sort_tests {
+    use super::sort_transparent_draw_indices;
+
+    fn sort_indices(initial: &[usize], depths: &[f32], ties: &[u64]) -> Vec<usize> {
+        let mut indices = initial.to_vec();
+        sort_transparent_draw_indices(&mut indices, |index| depths[index], |index| ties[index]);
+        indices
+    }
+
+    #[test]
+    fn sorts_layers_from_farthest_to_nearest() {
+        // Larger camera-space depth is farther from the camera.
+        let depths = [1.0_f32, 3.0, 2.0];
+        let ties = [10_u64, 20, 30];
+
+        for initial in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+            assert_eq!(sort_indices(&initial, &depths, &ties), vec![1, 2, 0]);
+        }
+    }
+
+    #[test]
+    fn equal_depth_layers_use_deterministic_tie_breaker() {
+        let depths = [2.0_f32; 3];
+        let ties = [30_u64, 10, 20];
+
+        for initial in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+            assert_eq!(sort_indices(&initial, &depths, &ties), vec![1, 2, 0]);
+        }
+    }
 }
